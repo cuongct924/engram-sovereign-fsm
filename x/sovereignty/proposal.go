@@ -209,12 +209,14 @@ func NewPrepareProposalHandler(k *keeper.Keeper, byzantineBehavior string, senso
 			CheckpointBlockHash:   anchor.ExpectedBlockHash(hBtcAnchored),
 		}
 
-		// Attach zk_proof_ref (EngramServer.tla:73-76) once RECOVERING,
-		// hysteresis is satisfied, and verification passes -- baseline via
-		// zkProofFreshnessBaseline, not a raw hEngramVerifiedPrev read.
+		healthy := types.IsHealthyCondition(in.Metrics, k.Params)
+		// Attach zk_proof_ref (EngramServer.tla:73-76) once RECOVERING is
+		// healthy, hysteresis is satisfied, and verification passes --
+		// baseline via zkProofFreshnessBaseline, not a raw hEngramVerifiedPrev
+		// read. Skip on absorbed degraded RECOVERING blocks (down-hysteresis).
 		baseline := zkProofFreshnessBaseline(ctx, k, currState, hEngramVerifiedPrev)
 		var zkProofRef []byte
-		if targetState == types.StateRecovering && in.SafeBlocks == k.Params.RecoveryHysteresisWait &&
+		if targetState == types.StateRecovering && healthy && in.SafeBlocks == k.Params.RecoveryHysteresisWait &&
 			daReceipt.Attestation && daReceipt.PublishedBlockHeight >= baseline {
 			if root, rerr := k.LastAnchoredRoot.Get(ctx); rerr == nil {
 				zkProofRef = root
@@ -225,7 +227,7 @@ func NewPrepareProposalHandler(k *keeper.Keeper, byzantineBehavior string, senso
 			Height:                       extHeight,
 			Certificates:                 certs,
 			FsmState:                     targetState,
-			Healthy:                      types.IsHealthyCondition(in.Metrics, k.Params),
+			Healthy:                      healthy,
 			Critical:                     types.IsCriticalCondition(in.Metrics, k.Params, in.SuspiciousDuration),
 			DaPublishedBlockHeight:       daReceipt.PublishedBlockHeight,
 			DaAttestation:                daReceipt.Attestation,
@@ -414,6 +416,19 @@ func NewProcessProposalHandler(k *keeper.Keeper, sensors ...*Sensors) sdk.Proces
 			CheckpointBlockHash:   anchor.BlockHash{Tag: ext.BtcCheckpointBlockHashTag, Height: ext.BtcCheckpointBlockHashHeight},
 		}
 
+		// Down-hysteresis absorption: when quorum already certifies a
+		// non-critical unhealthy state (!ext.Healthy, !ext.Critical) and
+		// CalculateNextState holds ANCHORED or RECOVERING only because
+		// u+1 < EffectiveDownHysteresisThreshold, enforcing a fresh receipt
+		// on the layer already certified unhealthy rejects every round and
+		// prevents PreBlocker from incrementing u (deadlocking demotion).
+		// Hard-gated baselines intentionally keep strict receipt enforcement,
+		// and any layer still certified healthy keeps its receipt check.
+		absorbingUnhealthy := !k.Baseline.HardGated() &&
+			!ext.Healthy && !ext.Critical &&
+			currState == ext.FsmState &&
+			(ext.FsmState == types.StateAnchored || ext.FsmState == types.StateRecovering)
+
 		// 2. DA pipeline check (IsValidProposal:308-311), utilizing req.Round
 		// for round-based tolerance widening.
 		round := uint64(req.Round)
@@ -424,7 +439,11 @@ func NewProcessProposalHandler(k *keeper.Keeper, sensors ...*Sensors) sdk.Proces
 		// DaVerifiedHeight grew past 0.
 		hEngramCurrent := uint64(req.Height)
 		isDAHealthy := types.IsDAHealthy(in.Metrics, k.Params)
-		if !da.VerifyReceipt(daReceipt, ext.FsmState, isDAHealthy, hEngramCurrent, k.Params.DAThreshold, round) {
+		daCheckState := ext.FsmState
+		if absorbingUnhealthy && !isDAHealthy {
+			daCheckState = types.StateSuspicious
+		}
+		if !da.VerifyReceipt(daReceipt, daCheckState, isDAHealthy, hEngramCurrent, k.Params.DAThreshold, round) {
 			fmt.Printf("engramd: ProcessProposal REJECT height=%d round=%d reason=da_verify_receipt daReceipt=%+v fsmState=%s isDAHealthy=%v hEngramCurrent=%d daThreshold=%d\n",
 				req.Height, req.Round, daReceipt, ext.FsmState, isDAHealthy, hEngramCurrent, k.Params.DAThreshold)
 			return reject, nil
@@ -437,7 +456,11 @@ func NewProcessProposalHandler(k *keeper.Keeper, sensors ...*Sensors) sdk.Proces
 		hBtcCurrent := in.Metrics.BtcCurrentHeight
 		hBtcAnchored, _ := k.HBtcAnchored.Get(ctx)
 		isBTCHealthy := types.IsBTCHealthy(in.Metrics, k.Params)
-		if !anchor.VerifyReceipt(btcReceipt, ext.FsmState, isBTCHealthy, hBtcCurrent, hBtcAnchored, round, k.Params.KDeepFinality) {
+		btcCheckState := ext.FsmState
+		if absorbingUnhealthy && !isBTCHealthy {
+			btcCheckState = types.StateSuspicious
+		}
+		if !anchor.VerifyReceipt(btcReceipt, btcCheckState, isBTCHealthy, hBtcCurrent, hBtcAnchored, round, k.Params.KDeepFinality) {
 			fmt.Printf("engramd: ProcessProposal REJECT height=%d round=%d reason=btc_verify_receipt btcReceipt=%+v fsmState=%s isBTCHealthy=%v hBtcCurrent=%d hBtcAnchored=%d kDeepFinality=%d\n",
 				req.Height, req.Round, btcReceipt, ext.FsmState, isBTCHealthy, hBtcCurrent, hBtcAnchored, k.Params.KDeepFinality)
 			return reject, nil
@@ -455,10 +478,13 @@ func NewProcessProposalHandler(k *keeper.Keeper, sensors ...*Sensors) sdk.Proces
 
 		// 5. Re-anchoring ZK-proof gating (IsValidProposal:336-338). baseline
 		// uses zkProofFreshnessBaseline, not a raw k.HEngramVerified read
-		// (which ratchets every block and would starve this gate).
+		// (which ratchets every block and would starve this gate). Guarded on
+		// ext.Healthy so an absorbed degraded RECOVERING block at SafeBlocks ==
+		// RecoveryHysteresisWait is not forced to attach a fresh proof while
+		// counting toward demotion back to SOVEREIGN.
 		hEngramVerifiedCommitted, _ := k.HEngramVerified.Get(ctx)
 		baseline := zkProofFreshnessBaseline(ctx, k, currState, hEngramVerifiedCommitted)
-		if ext.FsmState == types.StateRecovering && in.SafeBlocks == k.Params.RecoveryHysteresisWait {
+		if ext.FsmState == types.StateRecovering && ext.Healthy && in.SafeBlocks == k.Params.RecoveryHysteresisWait {
 			if !verifyZkProofFlag(ext.ZkProofRef, daReceipt, baseline) {
 				fmt.Printf("engramd: ProcessProposal REJECT height=%d round=%d reason=zk_proof_gate zkProofRefLen=%d daReceipt=%+v baseline=%d\n",
 					req.Height, req.Round, len(ext.ZkProofRef), daReceipt, baseline)

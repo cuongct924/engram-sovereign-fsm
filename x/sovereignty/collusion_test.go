@@ -275,12 +275,13 @@ func TestExtendVoteHandler_FalseObservationSignsTheLie(t *testing.T) {
 	require.NoError(t, proto.Unmarshal(resp.VoteExtension, &m))
 	require.Equal(t, uint64(9), m.BtcGap)
 
-	// A malformed spec must not crash the node; it signs the honest reading.
+	// A malformed spec must not crash the node; it signs the honest reading
+	// (fail-closed degraded BtcGap = SovereignThreshold when sensors are nil).
 	resp, err = NewExtendVoteHandler(k, nil, `false_observation:oops`)(ctx, &abci.RequestExtendVote{})
 	require.NoError(t, err)
 	var honest types.PeripheralMetrics
 	require.NoError(t, proto.Unmarshal(resp.VoteExtension, &honest))
-	require.Equal(t, uint64(0), honest.BtcGap)
+	require.Equal(t, k.Params.SovereignThreshold, honest.BtcGap)
 }
 
 func TestSplitByzantineBehaviorsComposes(t *testing.T) {

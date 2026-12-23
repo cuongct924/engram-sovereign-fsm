@@ -11,6 +11,7 @@ package anchor_test
 import (
 	"bytes"
 	"context"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -25,8 +26,24 @@ var smokeRoot = bytes.Repeat([]byte{0xab}, anchor.RootSize)
 
 func smokeRootSource(context.Context, uint64) ([]byte, error) { return smokeRoot, nil }
 
+func liveBTCClient() *anchor.RPCClient {
+	url := os.Getenv("BITCOIN_RPC_URL")
+	if url == "" {
+		url = "http://127.0.0.1:18443"
+	}
+	user := os.Getenv("BITCOIN_RPC_USER")
+	if user == "" {
+		user = "cuongct"
+	}
+	pass := os.Getenv("BITCOIN_RPC_PASSWORD")
+	if pass == "" {
+		pass = "cuongct123"
+	}
+	return anchor.NewRPCClient(url, user, pass)
+}
+
 func TestRPCClient_LiveSmoke(t *testing.T) {
-	c := anchor.NewRPCClient("http://127.0.0.1:18443", "cuongct", "cuongct123")
+	c := liveBTCClient()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -41,7 +58,7 @@ func TestRPCClient_LiveSmoke(t *testing.T) {
 }
 
 func TestAnchorTracker_LiveSmoke(t *testing.T) {
-	c := anchor.NewRPCClient("http://127.0.0.1:18443", "cuongct", "cuongct123")
+	c := liveBTCClient()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -81,7 +98,7 @@ func TestAnchorTracker_LiveSmoke(t *testing.T) {
 // confirmations field is inclusive -- so every claimed anchor advance was
 // rejected by every validator on the real 4-node testnet.
 func TestAnchorTracker_ConfirmedHeightAlwaysPassesVerifyAnchor(t *testing.T) {
-	c := anchor.NewRPCClient("http://127.0.0.1:18443", "cuongct", "cuongct123")
+	c := liveBTCClient()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -113,7 +130,7 @@ func TestAnchorTracker_ConfirmedHeightAlwaysPassesVerifyAnchor(t *testing.T) {
 // fundrawtransaction (selection+lock become one atomic RPC); concurrent
 // calls here must succeed or fail benignly, never with the race itself.
 func TestRPCClient_ConcurrentSubmitOpReturnDoesNotRaceOnSharedUTXOs(t *testing.T) {
-	c := anchor.NewRPCClient("http://127.0.0.1:18443", "cuongct", "cuongct123")
+	c := liveBTCClient()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 

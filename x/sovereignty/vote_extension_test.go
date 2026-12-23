@@ -357,9 +357,16 @@ func TestNewExtendVoteHandler_NilSensorsStillProducesDecodableExtension(t *testi
 	resp, err := handler(ctx, &abci.RequestExtendVote{})
 	require.NoError(t, err)
 	require.NotNil(t, resp)
+	require.NotEmpty(t, resp.VoteExtension, "uninitialized sensors must emit a non-empty fail-closed extension")
 
 	var decoded types.PeripheralMetrics
 	require.NoError(t, proto.Unmarshal(resp.VoteExtension, &decoded))
+	require.Equal(t, k.Params.SovereignThreshold, decoded.BtcGap)
+	require.Equal(t, k.Params.DAThreshold, decoded.DaGap)
+
+	verifyResp, err := NewVerifyVoteExtensionHandler(k)(ctx, &abci.RequestVerifyVoteExtension{VoteExtension: resp.VoteExtension})
+	require.NoError(t, err)
+	require.Equal(t, abci.ResponseVerifyVoteExtension_ACCEPT, verifyResp.Status)
 }
 
 func TestNewVerifyVoteExtensionHandler_AcceptsWellFormedExtension(t *testing.T) {
@@ -373,6 +380,43 @@ func TestNewVerifyVoteExtensionHandler_AcceptsWellFormedExtension(t *testing.T) 
 	resp, err := handler(ctx, &abci.RequestVerifyVoteExtension{VoteExtension: ext})
 	require.NoError(t, err)
 	require.Equal(t, abci.ResponseVerifyVoteExtension_ACCEPT, resp.Status)
+}
+
+func TestNewVerifyVoteExtensionHandler_RejectsEmptyExtension(t *testing.T) {
+	k, ctx := newVoteExtTestKeeperCtx(t)
+	handler := NewVerifyVoteExtensionHandler(k)
+
+	for _, ext := range [][]byte{nil, {}} {
+		resp, err := handler(ctx, &abci.RequestVerifyVoteExtension{VoteExtension: ext})
+		require.NoError(t, err)
+		require.Equal(t, abci.ResponseVerifyVoteExtension_REJECT, resp.Status,
+			"empty vote extension must be rejected rather than decoded as zero-gap healthy metrics")
+	}
+}
+
+func TestAggregateHealthCertificates_RejectsEmptyMetricsExtension(t *testing.T) {
+	k, ctx := newVoteExtTestKeeperCtx(t)
+	vals := registerVoteExtTestValidators(t, k, ctx, 1, 1, 1, 1)
+
+	// Even when all 4 validators sign an empty byte string with valid ed25519
+	// signatures, verifiedCertificate must exclude empty payloads so they can
+	// never form a quorum of default zero-gap ("healthy") metrics.
+	var certs []*types.SignedHealthCertificate
+	for _, v := range vals {
+		signBytes := cmttypes.VoteExtensionSignBytes(voteExtTestChainID, &cmtproto.Vote{Height: 10, Round: 0, Extension: nil})
+		sig, err := v.priv.Sign(signBytes)
+		require.NoError(t, err)
+		certs = append(certs, &types.SignedHealthCertificate{
+			ValidatorAddress:   v.addr,
+			Round:              0,
+			MetricsExtension:   nil,
+			ExtensionSignature: sig,
+		})
+	}
+
+	agg, ok := AggregateHealthCertificates(ctx, k, voteExtTestChainID, 10, certs)
+	require.False(t, ok, "signed empty extensions must not form an admissible quorum")
+	require.Nil(t, agg)
 }
 
 func TestNewVerifyVoteExtensionHandler_RejectsUndecodableExtension(t *testing.T) {

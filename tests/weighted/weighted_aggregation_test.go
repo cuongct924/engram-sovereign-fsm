@@ -161,7 +161,14 @@ func TestAgainstReference(t *testing.T) {
 				if mask>>i&1 == 0 {
 					continue
 				}
-				m := &types.PeripheralMetrics{BtcGap: uint64(rng.Intn(12)), DaGap: uint64(rng.Intn(40)), IsDasFailed: rng.Intn(2) == 0}
+				m := &types.PeripheralMetrics{
+					BtcGap:      uint64(rng.Intn(12)),
+					DaGap:       uint64(rng.Intn(40)),
+					IsDasFailed: rng.Intn(2) == 0,
+					// Non-zero peer count mirrors a live validator so (0,0,false)
+					// does not serialize to an empty proto3 payload.
+					CleanPeers: 3,
+				}
 				certs = append(certs, f.cert(t, i, m))
 				gap, da, das, pw = append(gap, m.BtcGap), append(da, m.DaGap), append(das, m.IsDasFailed), append(pw, p[i])
 			}

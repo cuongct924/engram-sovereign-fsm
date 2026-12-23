@@ -74,7 +74,9 @@ func NewExtendVoteHandler(k *keeper.Keeper, s *Sensors, byzantineBehavior string
 			}
 			var err error
 			if metrics, err = k.Metrics.Get(ctx); err != nil {
-				metrics = &types.PeripheralMetrics{}
+				// Fail closed when no sensor reading exists yet, rather than
+				// emitting an empty proto3 payload that decodes to zero gaps.
+				metrics = degradedMetrics(k.Params)
 			}
 		}
 		if byzantineBehavior != "" {
@@ -101,6 +103,13 @@ func NewVerifyVoteExtensionHandler(k *keeper.Keeper) sdk.VerifyVoteExtensionHand
 	reject := &abci.ResponseVerifyVoteExtension{Status: abci.ResponseVerifyVoteExtension_REJECT}
 
 	return func(ctx sdk.Context, req *abci.RequestVerifyVoteExtension) (*abci.ResponseVerifyVoteExtension, error) {
+		// Reject empty byte strings: under proto3, an empty payload decodes
+		// without error into zero-valued PeripheralMetrics (zero gaps, all
+		// failure flags false), which would misinterpret missing data as a
+		// healthy external-layer observation.
+		if len(req.VoteExtension) == 0 {
+			return reject, nil
+		}
 		var metrics types.PeripheralMetrics
 		if err := proto.Unmarshal(req.VoteExtension, &metrics); err != nil {
 			return reject, nil
@@ -227,6 +236,12 @@ func AggregateHealthCertificates(ctx sdk.Context, k *keeper.Keeper, chainID stri
 // extension signature covers (chainID, height, round, extension), returning
 // the decoded metrics and the signer's voting power.
 func verifiedCertificate(ctx sdk.Context, k *keeper.Keeper, chainID string, height int64, cert *types.SignedHealthCertificate) (*types.PeripheralMetrics, int64, bool) {
+	// Reject empty byte strings for the same semantic reason as
+	// NewVerifyVoteExtensionHandler: missing payloads must never decode into
+	// zero-gap healthy observations.
+	if len(cert.MetricsExtension) == 0 {
+		return nil, 0, false
+	}
 	vi, err := k.ValidatorPubKeys.Get(ctx, string(cert.ValidatorAddress))
 	if err != nil {
 		return nil, 0, false
